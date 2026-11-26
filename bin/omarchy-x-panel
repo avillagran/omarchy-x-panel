@@ -677,6 +677,47 @@ restore_chromeless() {
   ensure_client_fullscreen "${ap%%|*}"
 }
 
+# The hidden panel lives on its own special workspace. Omarchy's browser
+# launcher focuses the most recently focused window of the browser's class
+# after handing a link to it; with Chromium that can be the hidden panel, so
+# focusing it opens this special workspace and the new browser window maps
+# inside it, under a dimmed overlay, and vanishes when it closes. The panel
+# itself never opens the workspace, so whenever it is shown, the widget calls
+# this: other windows go to their monitor's normal workspace, the special
+# workspace closes, and the last window moved out gets focus.
+GUARD_LOCK="$RUNDIR/x-panel.guard.lock"
+guard_special() {
+  [ -L "$GUARD_LOCK" ] && return 0
+  exec 8>>"$GUARD_LOCK" || return 0
+  flock -w 3 8 || return 0
+  local saved ap a clients mons plan action target arg moved=""
+  saved=$(read_file_safe "$STATE" | tr -d '[:space:]'); ap=$(resolve "$saved"); a="${ap%%|*}"
+  clients=$(hypr_json hyprctl clients -j); mons=$(hypr_json hyprctl monitors -j)
+  plan=$(printf '%s\n' "${clients:-[]}" "${mons:-[]}" | jq -rs --arg sp "$SPECIAL" --arg a "$a" '
+    .[0] as $c | .[1] as $m
+    | ($c[] | select(.workspace.name == $sp and .address != $a) | . as $w
+       | ($m | map(select(.id == $w.monitor)) | .[0].activeWorkspace.id) as $ws
+       | select(($ws // 0) > 0) | "move \(.address) \($ws)"),
+      ($m[] | select(.specialWorkspace.name == $sp) | "close \(.name) -")' 2>/dev/null) || return 0
+  while read -r action target arg; do
+    case "$action" in
+      move)
+        [[ "$target" =~ ^0x[0-9a-fA-F]+$ && "$arg" =~ ^[0-9]+$ ]] || continue
+        hl_move "$target" "$arg" false && moved="$target" ;;
+      close)
+        [[ "$target" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+        # toggle_special acts on the focused monitor, and on a closed special
+        # workspace it would open it: check again right before toggling.
+        hyprctl dispatch "hl.dsp.focus({ monitor = \"$target\" })" >/dev/null 2>&1
+        hypr_json hyprctl monitors -j | jq -e --arg n "$target" --arg sp "$SPECIAL" \
+          'any(.[]; .name == $n and .focused and .specialWorkspace.name == $sp)' >/dev/null 2>&1 || continue
+        hyprctl dispatch "hl.dsp.workspace.toggle_special(\"${SPECIAL#special:}\")" >/dev/null 2>&1 ;;
+    esac
+  done <<< "$plan"
+  [ -n "$moved" ] && hl_focus "$moved"
+  return 0
+}
+
 # set-size <w> <h>: persist a size dragged with the grips for the monitor the
 # panel is on, then re-anchor it there.
 set_size() {
@@ -806,6 +847,7 @@ case "${1:-toggle}" in
     ;;
   geom) geom_json ;;
   chromeless) restore_chromeless ;;
+  guard-special) guard_special ;;
   set-size) set_size "${2:-}" "${3:-}" ;;
   hide-if-blurred) hide_if_blurred "${2:-}" ;;
   watchdog) watchdog ;;

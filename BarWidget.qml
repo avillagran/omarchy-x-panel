@@ -143,7 +143,13 @@ BarWidget {
           Quickshell.execDetached([root.binPath, "hide-if-blurred", addr])
       } else if (name === "fullscreen") {
         root.fullscreenActive = String(event.data || "") === "1"
-      } else if (name === "movewindowv2" || name === "openwindow" || name === "closewindow"
+      } else if (name === "activespecialv2" || name === "openwindow") {
+        // The hidden panel's special workspace was opened, or a window mapped
+        // in it: an external link focused the hidden panel. Put things back.
+        if (root.ownsPanel && String(event.data || "").indexOf("special:sidepanelX") >= 0)
+          Quickshell.execDetached([root.binPath, "guard-special"])
+        if (name === "openwindow") pollTimer.restart()
+      } else if (name === "movewindowv2" || name === "closewindow"
                  || name === "changefloatingmode" || name === "pin"
                  || name === "workspacev2" || name === "focusedmonv2"
                  || name === "monitoradded" || name === "monitorremoved") {

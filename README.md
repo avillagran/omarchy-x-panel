@@ -4,6 +4,10 @@ Opera-GX style always-on **X (x.com, Twitter) side panel** for [Omarchy](https:/
 
 The panel uses your **system default browser** and its native profile. The plugin reuses its tracked panel; otherwise it opens a dedicated window. Chromium browsers use a dedicated native popup with client-only fullscreen: browser controls are hidden while X keeps its unread count in the window title. Links to other sites open in a normal browser window. The compositor keeps the panel floating at the configured size. The popup is opened automatically through a short-lived, private local HTML launcher; no extension or browser debugging port is used. Floorp uses its native Web App mode. X Panel reuses or creates the X app registration and automatically disables **Show Toolbar** through Floorp’s native settings control before launching it. No manual installation or navigation inside the app is required. The toolbar setting applies to Floorp Web App windows; regular browser windows keep their controls. The adapter requires Python GObject introspection and the desktop AT-SPI accessibility service. It does not restart Floorp or rewrite a running `prefs.js`. It is pinned (visible on every workspace) and floating at a configurable position and size, toggled from the bar icon or `SUPER+SHIFT+X`. By default hiding never closes the window, so the session and scroll position are preserved; low-memory mode closes it instead to free memory.
 
+## Version 1.3.4
+
+- Links opened from other apps no longer land inside the hidden panel. Omarchy's browser launcher focuses the most recently focused window of the browser's class, which can be the hidden Chromium panel; that opened the panel's special workspace and the new browser window appeared there under a dimmed overlay. When that workspace opens without the panel asking for it, X Panel moves other windows to the monitor's normal workspace, closes it and focuses the new window. The panel stays hidden.
+
 ## Version 1.3.3
 
 - Hides the hyprbars title bar on the panel in Omarchy floating workspaces, using a panel-only tag and a rule reapplied whenever it is laid out.

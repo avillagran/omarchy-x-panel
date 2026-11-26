@@ -101,6 +101,43 @@ panel_nobar "$ADDRESS"
     def test_title_bar_rule_never_splices_an_invalid_address(self):
         self.assertEqual(self.nobar('0xabc" }) os.execute("x'), [])
 
+    def guard(self, clients, monitors):
+        with tempfile.TemporaryDirectory() as folder:
+            code = 'SPECIAL="special:sidepanelX"\n' + function('guard_special') + r'''
+GUARD_LOCK="$TESTDIR/guard.lock"; STATE=/unused
+read_file_safe() { echo '0xpanel|42'; }
+resolve() { echo '0x1|42'; }
+hypr_json() { case "$2" in clients) printf '%s' "$CLIENTS" ;; monitors) printf '%s' "$MONITORS" ;; esac; }
+hl_move() { echo "move $1 $2 $3" >&3; }
+hl_focus() { echo "focus $1" >&3; }
+hyprctl() { echo "$2" >&3; }
+exec 3>&1
+guard_special
+'''
+            return subprocess.check_output(['bash', '-c', code], text=True,
+                env={**os.environ, 'TESTDIR': folder, 'CLIENTS': json.dumps(clients),
+                     'MONITORS': json.dumps(monitors)}).splitlines()
+
+    SP = {'id': -98, 'name': 'special:sidepanelX'}
+
+    def test_link_window_in_hidden_panel_workspace_is_moved_out_and_focused(self):
+        clients = [{'address': '0x1', 'monitor': 0, 'workspace': self.SP},
+                   {'address': '0x2', 'monitor': 0, 'workspace': self.SP}]
+        monitors = [{'id': 0, 'name': 'eDP-1', 'focused': True,
+                     'activeWorkspace': {'id': 4}, 'specialWorkspace': {'name': 'special:sidepanelX'}}]
+        lines = self.guard(clients, monitors)
+        self.assertEqual(lines[0], 'move 0x2 4 false')
+        self.assertIn('hl.dsp.focus({ monitor = "eDP-1" })', lines[1])
+        self.assertIn('toggle_special("sidepanelX")', lines[2])
+        self.assertEqual(lines[-1], 'focus 0x2')
+        self.assertFalse(any('0x1' in line for line in lines))
+
+    def test_guard_never_opens_a_closed_panel_workspace(self):
+        clients = [{'address': '0x1', 'monitor': 0, 'workspace': self.SP}]
+        monitors = [{'id': 0, 'name': 'eDP-1', 'focused': True,
+                     'activeWorkspace': {'id': 4}, 'specialWorkspace': {'name': ''}}]
+        self.assertEqual(self.guard(clients, monitors), [])
+
     def launch(self, succeeds=True):
         with tempfile.TemporaryDirectory() as folder:
             code = function('launch_or_reuse') + r'''
