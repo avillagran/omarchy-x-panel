@@ -60,27 +60,69 @@ ensure_client_fullscreen 0x123 force
 '''
         self.assertEqual(subprocess.check_output(['bash','-c',code],text=True), '')
 
-    def restore(self, state, locked=False):
+    def restore(self, clients, monitors=None, locked=False, calls=1, tries_file=None):
         with tempfile.TemporaryDirectory() as folder:
-            code = function('restore_chromeless') + r'''
-X_CLIENT_FULLSCREEN=true; LOCK="$TESTDIR/lock"; STATE=/unused
-read_file_safe() { echo '0x123|42'; }
+            tries = tries_file or os.path.join(folder, 'tries')
+            code = ('SPECIAL="special:sidepanelX"\nCHROMELESS_MAX_RETRIES=3\n'
+                    + function('write_runtime_file')
+                    + function('restore_chromeless') + r'''
+X_CLIENT_FULLSCREEN=true; RUNDIR="$TESTDIR"; LOCK="$TESTDIR/lock"; STATE=/unused
+CHROMELESS_TRIES="$TRIES_FILE"
+read_file_safe() {
+  if [ "$1" = "$STATE" ]; then echo '0x123|42'
+  elif [ -f "$1" ]; then cat "$1"
+  fi
+}
 resolve() { echo "$1"; }
-state_of() { echo "$PANEL_STATE"; }
+hypr_json() { case "$2" in clients) printf '%s' "$CLIENTS" ;; monitors) printf '%s' "$MONITORS" ;; esac; }
 ensure_client_fullscreen() { echo "restore $1"; }
 if [ "$LOCKED" = true ]; then exec 8>>"$LOCK"; flock -n 8; fi
-restore_chromeless
-'''
+for _ in $(seq 1 "$CALLS"); do restore_chromeless; done
+''')
             return subprocess.check_output(['bash', '-c', code], text=True,
-                env={**os.environ, 'TESTDIR': folder, 'PANEL_STATE': state,
-                     'LOCKED': str(locked).lower()}).strip()
+                env={**os.environ, 'TESTDIR': folder, 'TRIES_FILE': tries,
+                     'CLIENTS': json.dumps(clients), 'MONITORS': json.dumps(monitors or []),
+                     'LOCKED': str(locked).lower(), 'CALLS': str(calls)}).splitlines()
 
     def test_workspace_change_restores_chromeless_visible_panel(self):
-        self.assertEqual(self.restore('visible'), 'restore 0x123')
+        clients = [{'address': '0x123', 'workspace': {'id': 2, 'name': '2'},
+                    'monitor': 0, 'pinned': True, 'floating': True, 'fullscreenClient': 0}]
+        self.assertEqual(self.restore(clients), ['restore 0x123'])
 
     def test_restore_chromeless_leaves_hidden_or_busy_panel_alone(self):
-        self.assertEqual(self.restore('hidden'), '')
-        self.assertEqual(self.restore('visible', locked=True), '')
+        hidden = [{'address': '0x123', 'workspace': self.SP,
+                   'monitor': 0, 'pinned': False, 'floating': True, 'fullscreenClient': 0}]
+        visible = [{'address': '0x123', 'workspace': {'id': 2, 'name': '2'},
+                    'monitor': 0, 'pinned': True, 'floating': True, 'fullscreenClient': 0}]
+        self.assertEqual(self.restore(hidden), [])
+        self.assertEqual(self.restore(visible, locked=True), [])
+
+    def test_restore_chromeless_bounds_retries_per_workspace_event(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tries = os.path.join(folder, 'tries')
+            pinned = [{'address': '0x123', 'workspace': {'id': 1, 'name': '1'},
+                       'monitor': 0, 'pinned': True, 'floating': True, 'fullscreenClient': 0}]
+            mon_ws2 = [{'id': 0, 'activeWorkspace': {'id': 2}}]
+            # Repeated failures on the same workspace stop after the 3-try budget.
+            self.assertEqual(self.restore(pinned, mon_ws2, calls=6, tries_file=tries),
+                             ['restore 0x123', 'restore 0x123', 'restore 0x123'])
+            # Switching the monitor to another workspace grants a fresh retry budget,
+            # even if Hyprland keeps the pinned window's own workspace.id unchanged.
+            mon_ws3 = [{'id': 0, 'activeWorkspace': {'id': 3}}]
+            self.assertEqual(self.restore(pinned, mon_ws3, calls=4, tries_file=tries),
+                             ['restore 0x123', 'restore 0x123', 'restore 0x123'])
+            # Once Hyprland reports client fullscreen, the budget file is cleared.
+            ok = [{'address': '0x123', 'workspace': {'id': 1, 'name': '1'},
+                   'monitor': 0, 'pinned': True, 'floating': True, 'fullscreenClient': 2}]
+            self.assertEqual(self.restore(ok, mon_ws3, calls=1, tries_file=tries), [])
+            self.assertFalse(os.path.exists(tries))
+
+    def test_widget_bounds_chromeless_retries_and_uses_non_stacking_processes(self):
+        qml = (Path(__file__).resolve().parents[1] / 'BarWidget.qml').read_text()
+        self.assertIn('chromelessRetriesLeft > 0 && !chromelessProc.running', qml)
+        self.assertIn('root.chromelessRetriesLeft -= 1', qml)
+        self.assertNotIn('execDetached([root.binPath, "chromeless"])', qml)
+        self.assertNotIn('execDetached([root.binPath, "guard-special"])', qml)
 
     def nobar(self, address):
         code = 'PANEL_TAG=x-panel\n' + function('panel_nobar') + r'''

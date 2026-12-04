@@ -30,6 +30,11 @@ BarWidget {
   // Panel window geometry from the helper's `geom` (monitor-relative).
   property var geom: ({ visible: false })
   property bool geomPending: false
+  property bool guardPending: false
+  // Bound chromeless restoration retries per workspace/window event so a
+  // failed restoration never loops spawning helpers while the panel is open.
+  readonly property int maxChromelessRetries: 3
+  property int chromelessRetriesLeft: 0
   property bool panelFocused: false
   // A fullscreen app on the active workspace hides the grips.
   property bool fullscreenActive: false
@@ -60,9 +65,13 @@ BarWidget {
       root.geom = g
       root.panelFocused = g.focused === true
       if (!gripLayer.dragging) gripLayer.syncFromGeom()
-      // Chromium got its toolbar back after a workspace change: hide it again.
-      if (g.visible === true && g.chromeless === false && root.ownsPanel && !gripLayer.dragging) {
-        Quickshell.execDetached([root.binPath, "chromeless"])
+      if (g.visible !== true || g.chromeless !== false) {
+        root.chromelessRetriesLeft = 0
+      } else if (root.ownsPanel && !gripLayer.dragging && root.chromelessRetriesLeft > 0 && !chromelessProc.running) {
+        // Chromium got its toolbar back after a workspace change: hide it again,
+        // bounded per workspace/window event.
+        root.chromelessRetriesLeft -= 1
+        chromelessProc.running = true
         settleTimer.restart()
       }
     } catch (e) {}
@@ -108,6 +117,19 @@ BarWidget {
     onExited: if (root.geomPending) { root.geomPending = false; running = true }
   }
 
+  Process {
+    id: chromelessProc
+    command: [root.binPath, "chromeless"]
+    running: false
+  }
+
+  Process {
+    id: guardSpecialProc
+    command: [root.binPath, "guard-special"]
+    running: false
+    onExited: if (root.guardPending) { root.guardPending = false; running = true }
+  }
+
   Timer {
     id: pollTimer
     interval: 300
@@ -135,6 +157,7 @@ BarWidget {
         var wasFocused = root.panelFocused
         root.panelFocused = addr !== "" && addr === root.panelAddr
         if (root.panelFocused) {
+          if (!wasFocused) root.chromelessRetriesLeft = root.maxChromelessRetries
           pollTimer.restart()
           if (!wasFocused && root.ownsPanel && root.curWatchdog)
             Quickshell.execDetached([root.binPath, "focused"])
@@ -146,13 +169,19 @@ BarWidget {
       } else if (name === "activespecialv2" || name === "openwindow") {
         // The hidden panel's special workspace was opened, or a window mapped
         // in it: an external link focused the hidden panel. Put things back.
-        if (root.ownsPanel && String(event.data || "").indexOf("special:sidepanelX") >= 0)
-          Quickshell.execDetached([root.binPath, "guard-special"])
-        if (name === "openwindow") pollTimer.restart()
+        if (root.ownsPanel && String(event.data || "").indexOf("special:sidepanelX") >= 0) {
+          if (guardSpecialProc.running) root.guardPending = true
+          else guardSpecialProc.running = true
+        }
+        if (name === "openwindow") {
+          root.chromelessRetriesLeft = root.maxChromelessRetries
+          pollTimer.restart()
+        }
       } else if (name === "movewindowv2" || name === "closewindow"
                  || name === "changefloatingmode" || name === "pin"
                  || name === "workspacev2" || name === "focusedmonv2"
                  || name === "monitoradded" || name === "monitorremoved") {
+        root.chromelessRetriesLeft = root.maxChromelessRetries
         pollTimer.restart()
       }
     }
@@ -169,6 +198,7 @@ BarWidget {
   }
 
   Component.onCompleted: {
+    root.chromelessRetriesLeft = root.maxChromelessRetries
     root.refresh()
     root.refreshUnread()
     // Load prefs + i18n via Process+StdioCollector (same robust pattern as the
@@ -180,6 +210,7 @@ BarWidget {
   }
 
   function toggle() {
+    root.chromelessRetriesLeft = root.maxChromelessRetries
     Quickshell.execDetached([root.binPath, "toggle"])
     Qt.callLater(function () { pollTimer.restart() })
   }
@@ -262,8 +293,8 @@ BarWidget {
       onStreamFinished: {
         try {
           var d = JSON.parse(text || "{}")
-          root.browsers = d.browsers || []
-          root.defaultBrowser = d.default || ""
+          root.browsers = Array.isArray(d.browsers) ? d.browsers.slice(0, 64) : []
+          root.defaultBrowser = typeof d.default === "string" ? d.default : ""
         } catch (e) {}
       }
     }
@@ -319,6 +350,7 @@ BarWidget {
   function refreshLabel(m) { return m >= 60 ? (m / 60) + " h" : m + " min" }
 
   function setPref(key, value) {
+    root.chromelessRetriesLeft = root.maxChromelessRetries
     Quickshell.execDetached([root.binPath, "set-pref", key, String(value)])
     settleTimer.restart()
   }
@@ -512,6 +544,7 @@ BarWidget {
       if (!liveTimer.running) liveTimer.start()
     }
     function pushLive() {
+      if (!/^[0-9a-fA-F]+$/.test(root.panelAddr)) return
       var w = "window = \"address:0x" + root.panelAddr + "\""
       Hyprland.dispatch("hl.dsp.window.resize({ " + w + ", x = " + liveW + ", y = " + liveH + " })")
       Hyprland.dispatch("hl.dsp.window.move({ " + w + ", x = " + (liveX + (root.geom.mx || 0)) + ", y = " + (liveY + (root.geom.my || 0)) + " })")
@@ -522,6 +555,7 @@ BarWidget {
       pushLive()
       dragging = false
       root.curWidth = liveW; root.curHeight = liveH
+      root.chromelessRetriesLeft = root.maxChromelessRetries
       Quickshell.execDetached([root.binPath, "set-size", String(liveW), String(liveH)])
       settleTimer.restart()
     }

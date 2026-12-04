@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Prepare Floorp's native X Web App without editing a running prefs.js."""
+import fcntl
 import json
 import os
 from pathlib import Path
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,14 +20,24 @@ spec.loader.exec_module(browser)
 
 
 def register(profile, app_id):
-    directory = Path(profile) / "ssb"
-    if directory.is_symlink() or not Path(profile).is_dir():
+    profile_path = Path(profile)
+    if profile_path.is_symlink() or not profile_path.is_dir():
+        raise ValueError("Unsafe Floorp profile directory")
+    if os.lstat(profile_path).st_uid != os.getuid():
+        raise ValueError("Unsafe Floorp profile directory")
+    directory = profile_path / "ssb"
+    if directory.is_symlink():
         raise ValueError("Unsafe Floorp app directory")
     directory.mkdir(mode=0o700, exist_ok=True)
+    dir_info = os.lstat(directory)
+    if not stat.S_ISDIR(dir_info.st_mode) or dir_info.st_uid != os.getuid():
+        raise ValueError("Unsafe Floorp app directory")
     directory.chmod(0o700)
-    if (directory / "ssb.json").exists():
-        (directory / "ssb.json").chmod(0o600, follow_symlinks=False)
     path = directory / "ssb.json"
+    if path.is_symlink():
+        raise ValueError("Unsafe Floorp app registry")
+    if path.exists():
+        path.chmod(0o600, follow_symlinks=False)
     original = browser.read_text(path) if path.exists() else None
     data = json.loads(original) if original is not None else {}
     if any(app.get("id") == app_id for app in data.values()):
@@ -67,13 +80,40 @@ def hide_toolbar(command, profile):
             call("Set", GLib.Variant("(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", False))))
 
 
-def _hide_toolbar(command, profile):
+def profile_pid(profile):
+    """Return the PID of the live process holding this Floorp profile's lock."""
+    profile_path = Path(profile)
+    if profile_path.is_symlink() or not profile_path.is_dir():
+        return None
+    lock_path = profile_path / ".parentlock"
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        query = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+        l_type, _, _, _, l_pid = struct.unpack("hhqqi", fcntl.fcntl(fd, fcntl.F_GETLK, query))
+        if l_type != fcntl.F_UNLCK and l_pid > 0:
+            return l_pid
+        return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _hide_toolbar(command, profile, *, atspi=None, pid_lookup=profile_pid,
+                  popen=subprocess.Popen, sleep=time.sleep, monotonic=time.monotonic):
     # Floorp observes this preference live. Use its own settings control, never
     # overwrite prefs.js or restart the user's browser to apply the change.
-    import gi
-    gi.require_version("Atspi", "2.0")
-    from gi.repository import Atspi
-    Atspi.set_timeout(1000, 1000)
+    if atspi is None:
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi as atspi
+    atspi.set_timeout(1000, 1000)
 
     budget = [0]
     def visit():
@@ -94,15 +134,21 @@ def _hide_toolbar(command, profile):
             yield from tabs(node.get_child_at_index(index), depth + 1)
 
     def apps():
-        desktop = Atspi.get_desktop(0)
+        # Scope accessibility inspection strictly to the Floorp process holding
+        # the selected profile's lock, never another open Floorp profile.
+        pid = pid_lookup(profile)
+        if pid is None or pid <= 0:
+            return
+        desktop = atspi.get_desktop(0)
         for index in range(min(desktop.get_child_count(), 80)):
             app = desktop.get_child_at_index(index)
-            if app is not None and app.get_name() == "Floorp":
+            if app is not None and app.get_name() == "Floorp" and app.get_process_id() == pid:
                 yield app
 
+    launch_cmd = [*browser.without_profile(command), "--profile", profile,
+                  "--new-tab", "about:hub#/features/webapps"]
     previous = [tab for app in apps() for tab in tabs(app)]
-    subprocess.Popen([*command, "--profile", profile, "--new-tab", "about:hub#/features/webapps"],
-                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    popen(launch_cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def controls(node, depth=0):
         visit()
@@ -118,17 +164,17 @@ def _hide_toolbar(command, profile):
         for index in range(min(node.get_child_count(), 80)):
             yield from controls(node.get_child_at_index(index), depth + 1)
 
-    started = time.monotonic()
+    started = monotonic()
     deadline = started + 18
     retried = False
-    while time.monotonic() < deadline:
+    while monotonic() < deadline:
         budget[0] = 0
         for app in apps():
             for control in controls(app):
-                if control.get_state_set().contains(Atspi.StateType.CHECKED):
+                if control.get_state_set().contains(atspi.StateType.CHECKED):
                     if not control.get_action_iface().do_action(0):
                         raise ValueError("Floorp refused the toolbar setting")
-                    time.sleep(0.2)
+                    sleep(0.2)
                     break
                 # Close only the settings tab this invocation created.
                 for tab in list(tabs(app)):
@@ -142,17 +188,19 @@ def _hide_toolbar(command, profile):
                 return
         # A first-run browser can create profiles.ini before its remote command
         # listener is ready. Retry once after startup, without spawning a loop.
-        if not retried and time.monotonic() - started > 5:
-            subprocess.Popen([*command, "--profile", profile, "--new-tab", "about:hub#/features/webapps"],
-                             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not retried and monotonic() - started > 5:
+            popen(launch_cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             retried = True
-        time.sleep(0.2)
+        sleep(0.2)
     raise ValueError("Floorp Web App toolbar setting could not be verified")
 
 
 if __name__ == "__main__":
     try:
-        info = json.loads(sys.stdin.read(262145))
+        raw = sys.stdin.read(262145)
+        if len(raw) > 262144:
+            raise ValueError("Oversized Floorp configuration input")
+        info = json.loads(raw)
         register(info["profile"], info["appId"])
         hide_toolbar(info["baseCommand"], info["profile"])
     except Exception as error:

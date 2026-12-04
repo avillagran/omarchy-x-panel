@@ -7,6 +7,8 @@ The panel uses your **system default browser** and its native profile. The plugi
 ## Version 1.3.4
 
 - Links opened from other apps no longer land inside the hidden panel. Omarchy's browser launcher focuses the most recently focused window of the browser's class, which can be the hidden Chromium panel; that opened the panel's special workspace and the new browser window appeared there under a dimmed overlay. When that workspace opens without the panel asking for it, X Panel moves other windows to the monitor's normal workspace, closes it and focuses the new window. The panel stays hidden.
+- Scopes Floorp's AT-SPI toolbar setup strictly to the live process holding the selected profile's `.parentlock`, so an open settings tab in another Floorp profile is never modified.
+- Bounds Chromium chromeless restoration retries per workspace/window event in both the bar widget and the helper, using non-stacking helper processes so a failed restoration never loops.
 
 ## Version 1.3.3
 

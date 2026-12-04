@@ -34,6 +34,8 @@ LAST_RELOAD="$RUNDIR/x-panel.last-reload"   # epoch seconds of the last watchdog
 PENDING="$RUNDIR/x-panel.reload-pending"    # watchdog asked for a reload on next focus
 LOCK="$RUNDIR/x-panel.lock"             # held by toggle/show/hide while they run
 CANCEL="$RUNDIR/x-panel.cancel"         # a toggle arrived while another was running
+CHROMELESS_TRIES="$RUNDIR/x-panel.chromeless-tries" # bounded retries per window/workspace
+CHROMELESS_MAX_RETRIES=3
 
 export HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -1 "$RUNDIR"/hypr/ 2>/dev/null | grep -E '^[0-9a-f]{8}' | head -1)}"
 export XDG_RUNTIME_DIR="$RUNDIR"
@@ -130,11 +132,16 @@ migrate_prefs() {
     && rm -f "$LEGACY_PREFS"
 }
 
-# Atomic state-file write (exclusive temp in same dir, then mv -f) — G12.
-write_state() {
-  local tmp; tmp=$(mktemp -p "$RUNDIR")
-  echo "$1" > "$tmp" && mv -f "$tmp" "$STATE"
+# Atomic runtime-file write (exclusive temp in same dir, then mv -f) — G12.
+write_runtime_file() {
+  local tmp; tmp=$(mktemp -p "$RUNDIR") || return 1
+  if printf '%s\n' "$2" > "$tmp"; then
+    mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
+  else
+    rm -f "$tmp"; return 1
+  fi
 }
+write_state() { write_runtime_file "$STATE" "$1"; }
 pref() { read_prefs | jq -r --arg k "$1" '.[$k]'; }
 
 # ---- browser ----------------------------------------------------------------
@@ -257,6 +264,7 @@ ensure_float() {
 ensure_client_fullscreen() {
   [ "$X_CLIENT_FULLSCREEN" = true ] || return 0
   local a="$1"
+  [[ "$a" =~ ^0x[0-9a-fA-F]+$ ]] || return 0
   [ "${2:-}" != force ] && [ "$(window_field "$a" fullscreenClient)" = 2 ] && return 0
   if [ "${2:-}" = force ]; then
     hyprctl dispatch "hl.dsp.window.fullscreen_state({ internal = 0, client = 0, action = \"set\", window = \"address:$a\" })" >/dev/null 2>&1 || return 1
@@ -418,6 +426,7 @@ apply_layout() {
   read -r w h <<< "$(resize_and_measure "$a" "$w" "$h")"
   # Chromium may restore its controls on resize without changing Hyprland's
   # cached fullscreenClient value. Send a real 0 -> 2 transition afterwards.
+  rm -f "$CHROMELESS_TRIES"
   ensure_client_fullscreen "$a" force
   xy=$(compute_xy "$(pref side)" "$(pref valign)" "$mw" "$w" "$sy" "$sh" "$h")
   x="${xy%|*}"; y="${xy#*|}"
@@ -482,6 +491,7 @@ launch_or_reuse() {
 # panel first.
 reload_window() {
   local a="$1"
+  [[ "$a" =~ ^0x[0-9a-fA-F]+$ ]] || return 1
   hyprctl dispatch "hl.dsp.send_key_state({ mods = \"\", key = \"F5\", state = \"down\", window = \"address:$a\" })" >/dev/null 2>&1 || return 1
   sleep 0.05
   hyprctl dispatch "hl.dsp.send_key_state({ mods = \"\", key = \"F5\", state = \"up\", window = \"address:$a\" })" >/dev/null 2>&1
@@ -521,7 +531,7 @@ window_field() {
   hypr_json hyprctl clients -j 2>/dev/null | jq -r --arg a "$1" --arg f "$2" '.[] | select(.address==$a) | .[$f] | tostring' | head -n1 || true
 }
 num_file() { local v; v=$(read_file_safe "$1" | tr -d '[:space:]'); [[ "$v" =~ ^[0-9]+$ ]] && echo "$v" || echo 0; }
-write_num() { local tmp; tmp=$(mktemp -p "$RUNDIR") && echo "$2" > "$tmp" && mv -f "$tmp" "$1"; }
+write_num() { write_runtime_file "$1" "$2"; }
 
 # Watchdog, polled by the bar widget once a minute. After three consecutive
 # unhealthy titles it flags a reload, done the next time the panel is shown or
@@ -569,10 +579,11 @@ reveal_window() {
 }
 hide_window() {
   local ap="$1" a="${1%%|*}"
+  rm -f "$CHROMELESS_TRIES"
   if [ "$(pref lowmem)" = "true" ]; then close_guarded "$ap" "${2:-focus}"; return; fi
   ensure_pin "$a" false
   hl_move "$a" "$SPECIAL" false
-  local tmp; tmp=$(mktemp -p "$RUNDIR") && date +%s > "$tmp" && mv -f "$tmp" "$HIDDEN_AT"
+  write_runtime_file "$HIDDEN_AT" "$(date +%s)"
 }
 
 # ---- low-memory mode -------------------------------------------------------
@@ -666,15 +677,41 @@ geom_json() {
 # changes workspace (switching workspaces or focusing another monitor), and
 # Chromium then shows its tabs and toolbar again. The widget calls this when
 # `geom` reports it; a running toggle re-applies it itself, so skip then.
+# Retries are bounded per (window, workspace, monitor) so a failed restoration
+# never loops indefinitely.
 restore_chromeless() {
   [ "$X_CLIENT_FULLSCREEN" = true ] || return 0
   [ -L "$LOCK" ] && return 0
   exec 9>>"$LOCK" || return 0
   flock -n 9 || return 0
-  local saved ap
-  saved=$(read_file_safe "$STATE" | tr -d '[:space:]'); ap=$(resolve "$saved")
-  [ -n "$ap" ] && [ "$(state_of "$ap")" = visible ] || return 0
-  ensure_client_fullscreen "${ap%%|*}"
+  local saved ap a clients mons info ws mon fc key prev prev_key prev_count count
+  saved=$(read_file_safe "$STATE" | tr -d '[:space:]'); ap=$(resolve "$saved"); a="${ap%%|*}"
+  [[ "$a" =~ ^0x[0-9a-fA-F]+$ ]] || return 0
+  clients=$(hypr_json hyprctl clients -j 2>/dev/null)
+  mons=$(hypr_json hyprctl monitors -j 2>/dev/null)
+  info=$(printf '%s\n' "${clients:-[]}" "${mons:-[]}" | jq -rs --arg a "$a" --arg sp "$SPECIAL" '
+    .[0] as $c | .[1] as $m | ($c | map(select(.address == $a)) | .[0]) as $w
+    | if $w == null or $w.workspace.name == $sp or ($w.pinned | not) or ($w.floating | not) then empty
+      else (($m | map(select(.id == $w.monitor)) | .[0].activeWorkspace.id) // $w.workspace.id // 0) as $ws
+      | "\($ws) \($w.monitor // -1) \($w.fullscreenClient // 0)" end' | head -n1 || true)
+  [ -n "$info" ] || return 0
+  read -r ws mon fc <<< "$info"
+  if [ "$fc" = 2 ]; then
+    rm -f "$CHROMELESS_TRIES"
+    return 0
+  fi
+  key="$a|$ws|$mon"
+  prev=$(read_file_safe "$CHROMELESS_TRIES" | tr -d '\r\n')
+  prev_key="${prev%% *}"
+  prev_count="${prev##* }"
+  if [ "$prev_key" = "$key" ] && [[ "$prev_count" =~ ^[0-9]+$ ]]; then
+    count="$prev_count"
+  else
+    count=0
+  fi
+  [ "$count" -ge "${CHROMELESS_MAX_RETRIES:-3}" ] && return 0
+  write_runtime_file "$CHROMELESS_TRIES" "$key $(( count + 1 ))" || return 0
+  ensure_client_fullscreen "$a"
 }
 
 # The hidden panel lives on its own special workspace. Omarchy's browser
@@ -738,7 +775,7 @@ set_size() {
 hide_if_blurred() {
   [ "$(pref autohide)" = "true" ] || return 0
   local to="${1#0x}" saved ap a cls
-  [[ "$to" =~ ^[0-9a-f]+$ ]] || return 0
+  [[ "$to" =~ ^[0-9a-fA-F]+$ ]] || return 0
   saved=$(read_file_safe "$STATE" | tr -d '[:space:]'); ap=$(resolve "$saved"); a="${ap%%|*}"
   [ -n "$a" ] && [ -n "$to" ] && [ "${a#0x}" != "$to" ] || return 0
   [ "$(state_of "$ap")" = "visible" ] || return 0
@@ -867,7 +904,7 @@ case "${1:-toggle}" in
   close)
     saved=$(read_file_safe "$STATE" | tr -d '[:space:]'); ap=$(resolve "$saved")
     if [ -n "$ap" ]; then a="${ap%%|*}"; hyprctl dispatch "hl.dsp.window.close({ window = \"address:$a\" })" >/dev/null 2>&1; fi
-    rm -f "$STATE"
+    rm -f "$STATE" "$CHROMELESS_TRIES"
     ;;
   set-pref)
     key="$2"; val="$3"

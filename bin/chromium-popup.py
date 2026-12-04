@@ -101,7 +101,10 @@ def launch(info):
 
 if __name__ == "__main__":
     try:
-        launch(json.loads(sys.stdin.read(262145)))
+        raw = sys.stdin.read(262145)
+        if len(raw) > 262144:
+            raise ValueError("Oversized popup launcher input")
+        launch(json.loads(raw))
     except Exception as error:
         print("Cannot open Chromium popup: " + str(error), file=sys.stderr)
         sys.exit(1)

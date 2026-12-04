@@ -14,14 +14,14 @@ class RuntimeFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             bin_path = Path(folder) / 'bin'
             bin_path.mkdir()
-            for name in ['panel-browser.py', 'chromium-popup.py', 'process_io.py']:
+            for name in ['panel-browser.py', 'chromium-popup.py', 'floorp-configure.py', 'process_io.py']:
                 shutil.copyfile(ROOT / 'bin' / name, bin_path / name)
             env = dict(os.environ)
             env.pop('PYTHONDONTWRITEBYTECODE', None)
             for _ in range(2):
-                for name in ['panel-browser.py', 'chromium-popup.py']:
+                for name in ['panel-browser.py', 'chromium-popup.py', 'floorp-configure.py']:
                     subprocess.run([sys.executable, '-c',
                         'import runpy,sys; runpy.run_path(sys.argv[1], run_name="probe")',
                         str(bin_path / name)], env=env, check=True, timeout=5)
             self.assertEqual(sorted(p.name for p in bin_path.iterdir()),
-                             ['chromium-popup.py', 'panel-browser.py', 'process_io.py'])
+                             ['chromium-popup.py', 'floorp-configure.py', 'panel-browser.py', 'process_io.py'])
