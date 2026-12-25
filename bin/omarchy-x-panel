@@ -397,12 +397,15 @@ panel_box() {
 # On Omarchy's floating workspaces hyprbars draws a title bar above floating
 # windows; the panel drops it, as omarchy-t3-widget does. The rule follows a
 # tag on the panel window only, and a config reload forgets the rule, so it
-# is registered again every time the panel is laid out.
+# is registered again every time the panel is laid out. `class` matches any
+# window: it is there because Hyprland re-applies only class and title rules
+# when a title changes, and Omarchy's own no_bar rule for Chromium browsers
+# matches by class. A tag-only rule loses to it on the first title change.
 PANEL_TAG=x-panel
 panel_nobar() {
   local a="$1"
   [[ "$a" =~ ^0x[0-9a-fA-F]+$ ]] || return 0
-  hyprctl eval "hl.window_rule({ name = \"$PANEL_TAG\", match = { tag = \"$PANEL_TAG\" }, [\"hyprbars:no_bar\"] = true })" >/dev/null 2>&1
+  hyprctl eval "hl.window_rule({ name = \"$PANEL_TAG\", match = { tag = \"$PANEL_TAG\", class = \".*\" }, [\"hyprbars:no_bar\"] = true })" >/dev/null 2>&1
   hyprctl eval "hl.dispatch(hl.dsp.window.tag({ tag = \"+$PANEL_TAG\", window = \"address:$a\" }))" >/dev/null 2>&1
   return 0
 }
