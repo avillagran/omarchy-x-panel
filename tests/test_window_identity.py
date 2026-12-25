@@ -94,9 +94,14 @@ panel_nobar "$ADDRESS"
     def test_floating_workspace_title_bar_is_dropped_by_tag(self):
         lines = self.nobar('0xabc')
         self.assertEqual(len(lines), 2)
-        self.assertIn('match = { tag = "x-panel" }', lines[0])
+        self.assertIn('match = { tag = "x-panel", ', lines[0])
         self.assertIn('["hyprbars:no_bar"] = true', lines[0])
         self.assertIn('tag = "+x-panel", window = "address:0xabc"', lines[1])
+
+    def test_title_bar_rule_is_reapplied_when_the_title_changes(self):
+        # Hyprland re-applies only class/title rules on a title change, so a
+        # tag-only match loses to Omarchy's class-matched Chromium rule.
+        self.assertIn('class = ".*"', self.nobar('0xabc')[0])
 
     def test_title_bar_rule_never_splices_an_invalid_address(self):
         self.assertEqual(self.nobar('0xabc" }) os.execute("x'), [])
